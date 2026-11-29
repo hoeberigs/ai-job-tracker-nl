@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -9,6 +11,18 @@ from typing import Any
 
 from src.models import Job
 
+
+# A posting is re-observed every day it stays open, and on most days nothing
+# about it changes. Storing the full row (description included) per day grew
+# the file past GitHub's 100 MB limit while holding ~4.6k distinct versions in
+# ~40k rows. So each distinct version is stored once in job_versions, each
+# daily sighting is a slim row in job_observations, and the `jobs` view
+# rebuilds the original one-row-per-sighting table with the same ids and
+# columns, so every read keeps working unchanged.
+_VERSION_FIELDS = (
+    "title", "company", "location", "url", "source", "description",
+    "salary", "posted_date", "seniority", "category", "sector", "skills", "remote",
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS scrape_runs (
@@ -19,9 +33,9 @@ CREATE TABLE IF NOT EXISTS scrape_runs (
     source TEXT DEFAULT 'manual'
 );
 
-CREATE TABLE IF NOT EXISTS jobs (
+CREATE TABLE IF NOT EXISTS job_versions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id INTEGER NOT NULL REFERENCES scrape_runs(id),
+    fingerprint TEXT NOT NULL UNIQUE,
     title TEXT,
     company TEXT,
     location TEXT,
@@ -30,26 +44,101 @@ CREATE TABLE IF NOT EXISTS jobs (
     description TEXT,
     salary TEXT,
     posted_date TEXT,
-    scraped_at TEXT,
     seniority TEXT,
     category TEXT,
     sector TEXT,
     skills TEXT,
-    remote TEXT,
+    remote TEXT
+);
+
+CREATE TABLE IF NOT EXISTS job_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL REFERENCES scrape_runs(id),
+    version_id INTEGER NOT NULL REFERENCES job_versions(id),
+    url TEXT,
+    scraped_at TEXT,
     UNIQUE(url, run_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_jobs_run_id ON jobs(run_id);
-CREATE INDEX IF NOT EXISTS idx_jobs_category ON jobs(category);
+CREATE INDEX IF NOT EXISTS idx_obs_run_id ON job_observations(run_id);
+CREATE INDEX IF NOT EXISTS idx_obs_version_id ON job_observations(version_id);
+
+CREATE VIEW IF NOT EXISTS jobs AS
+SELECT o.id AS id, o.run_id AS run_id, v.title AS title, v.company AS company,
+       v.location AS location, o.url AS url, v.source AS source,
+       v.description AS description, v.salary AS salary,
+       v.posted_date AS posted_date, o.scraped_at AS scraped_at,
+       v.seniority AS seniority, v.category AS category, v.sector AS sector,
+       v.skills AS skills, v.remote AS remote
+FROM job_observations o JOIN job_versions v ON v.id = o.version_id;
 """
 
 
+def _fingerprint(values: tuple) -> str:
+    return hashlib.sha256(
+        json.dumps(list(values), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _version_id(conn: sqlite3.Connection, values: tuple) -> int:
+    fp = _fingerprint(values)
+    row = conn.execute("SELECT id FROM job_versions WHERE fingerprint = ?", (fp,)).fetchone()
+    if row:
+        return row[0]
+    cur = conn.execute(
+        f"INSERT INTO job_versions (fingerprint, {', '.join(_VERSION_FIELDS)}) "
+        f"VALUES (?, {', '.join('?' for _ in _VERSION_FIELDS)})",
+        (fp, *values),
+    )
+    return cur.lastrowid
+
+
+def _migrate_legacy_jobs_table(conn: sqlite3.Connection) -> bool:
+    """Move a pre-normalisation `jobs` table into versions + observations.
+
+    Lossless: ids, run ids, url and scraped_at stay on the observation, every
+    other column is carried verbatim on the version, and the `jobs` view
+    returns the same rows. Returns True when a migration ran.
+    """
+    row = conn.execute(
+        "SELECT type FROM sqlite_master WHERE name = 'jobs'"
+    ).fetchone()
+    if not row or row[0] != "table":
+        return False
+
+    conn.execute("ALTER TABLE jobs RENAME TO jobs_legacy")
+    conn.executescript(_SCHEMA)
+    legacy = conn.execute(
+        f"SELECT id, run_id, url, scraped_at, {', '.join(_VERSION_FIELDS)} "
+        "FROM jobs_legacy ORDER BY id"
+    )
+    for r in legacy.fetchall():
+        vid = _version_id(conn, tuple(r[f] for f in _VERSION_FIELDS))
+        conn.execute(
+            "INSERT INTO job_observations (id, run_id, version_id, url, scraped_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (r["id"], r["run_id"], vid, r["url"], r["scraped_at"]),
+        )
+    seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'jobs_legacy'").fetchone()
+    if seq:
+        conn.execute(
+            "INSERT OR REPLACE INTO sqlite_sequence (name, seq) VALUES ('job_observations', ?)",
+            (seq[0],),
+        )
+    conn.execute("DROP TABLE jobs_legacy")
+    conn.execute("DELETE FROM sqlite_sequence WHERE name = 'jobs_legacy'")
+    conn.commit()
+    conn.execute("VACUUM")
+    return True
+
+
 def init_db(db_path: str = "data/jobs.db") -> sqlite3.Connection:
-    """Create tables if needed and return a connection."""
+    """Create tables if needed, migrate a legacy layout, return a connection."""
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    conn.executescript(_SCHEMA)
+    if not _migrate_legacy_jobs_table(conn):
+        conn.executescript(_SCHEMA)
     return conn
 
 
@@ -63,7 +152,7 @@ def save_run(conn: sqlite3.Connection, jobs: list[Job], source: str = "manual") 
         "SELECT id FROM scrape_runs WHERE run_date = ?", (today,)
     ).fetchall()
     for row in existing:
-        conn.execute("DELETE FROM jobs WHERE run_id = ?", (row["id"],))
+        conn.execute("DELETE FROM job_observations WHERE run_id = ?", (row["id"],))
         conn.execute("DELETE FROM scrape_runs WHERE id = ?", (row["id"],))
 
     cur = conn.execute(
@@ -73,18 +162,17 @@ def save_run(conn: sqlite3.Connection, jobs: list[Job], source: str = "manual") 
     run_id = cur.lastrowid
 
     for job in jobs:
+        values = (
+            job.title, job.company, job.location, job.url, job.source,
+            job.description, job.salary, job.posted_date,
+            job.seniority, job.category, job.sector,
+            ", ".join(job.skills) if job.skills else "",
+            job.remote,
+        )
         conn.execute(
-            """INSERT OR IGNORE INTO jobs
-               (run_id, title, company, location, url, source, description,
-                salary, posted_date, scraped_at, seniority, category, sector, skills, remote)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                run_id, job.title, job.company, job.location, job.url, job.source,
-                job.description, job.salary, job.posted_date, job.scraped_at,
-                job.seniority, job.category, job.sector,
-                ", ".join(job.skills) if job.skills else "",
-                job.remote,
-            ),
+            "INSERT OR IGNORE INTO job_observations (run_id, version_id, url, scraped_at) "
+            "VALUES (?, ?, ?, ?)",
+            (run_id, _version_id(conn, values), job.url, job.scraped_at),
         )
 
     conn.commit()

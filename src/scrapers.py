@@ -38,13 +38,46 @@ SEARCH_QUERIES = [
 ]
 
 
+_RETRY_STATUSES = (429, 503)
+_BACKOFF_SECONDS = (20, 60)
+_MAX_RETRY_AFTER = 120
+_exhausted_hosts: set[str] = set()
+
+
+def _get(url: str, params: Optional[dict] = None, timeout: int = 20) -> requests.Response:
+    """GET that waits and retries on rate limiting instead of giving up.
+
+    LinkedIn started answering 429 for whole queries in Nov 2026. Each retry
+    honours Retry-After when given (capped), otherwise waits a fixed backoff.
+    The final response is returned as-is so callers keep their own handling.
+    A host still limiting after all retries is not waited on again this run,
+    which bounds the extra runtime to one backoff cycle per host.
+    """
+    host = url.split("/")[2]
+    resp = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
+    if host in _exhausted_hosts:
+        return resp
+    for wait in _BACKOFF_SECONDS:
+        if resp.status_code not in _RETRY_STATUSES:
+            break
+        retry_after = resp.headers.get("Retry-After", "")
+        delay = min(int(retry_after), _MAX_RETRY_AFTER) if retry_after.isdigit() else wait
+        print(f"  [{host}] HTTP {resp.status_code}, retrying in {delay}s")
+        time.sleep(delay + random.uniform(0, 5))
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
+    if resp.status_code in _RETRY_STATUSES:
+        _exhausted_hosts.add(host)
+        print(f"  [{host}] still rate-limited after retries; no further waits this run")
+    return resp
+
+
 def _fetch_description(url: str, selectors: list[str]) -> str:
     """Fetch a job's detail page and extract description text."""
     if not url:
         return ""
     try:
         time.sleep(random.uniform(0.8, 1.5))
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = _get(url, timeout=15)
         if resp.status_code != 200:
             return ""
         soup = BeautifulSoup(resp.text, "html.parser")
@@ -85,7 +118,7 @@ class LinkedInScraper(BaseScraper):
         }
         try:
             time.sleep(random.uniform(1.5, 3.0))
-            resp = requests.get(self.BASE_URL, params=params, headers=HEADERS, timeout=20)
+            resp = _get(self.BASE_URL, params=params, timeout=20)
             resp.raise_for_status()
         except requests.RequestException as e:
             print(f"  [linkedin] Request failed: {e}")
